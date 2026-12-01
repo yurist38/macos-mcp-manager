@@ -69,6 +69,14 @@ impl Manager {
     }
 
     pub fn toggle(&self, view: &ClientView, server: &Server) -> Result<()> {
+        self.change(view, server, false)
+    }
+
+    pub fn uninstall(&self, view: &ClientView, server: &Server) -> Result<()> {
+        self.change(view, server, true)
+    }
+
+    fn change(&self, view: &ClientView, server: &Server, uninstall: bool) -> Result<()> {
         self.recover()?;
         let configured = self
             .sources
@@ -93,7 +101,11 @@ impl Manager {
             bail!("Server changed. Wait for the menu to update and try again.");
         }
         let mut parked = state.parked.clone();
-        let after = clients::edit(&view.source, expected, server, &mut parked)?;
+        let after = if uninstall {
+            clients::uninstall(&view.source, expected, server, &mut parked)?
+        } else {
+            clients::edit(&view.source, expected, server, &mut parked)?
+        };
         // Validate the entire resulting client inventory before writing anything.
         clients::inventory(&view.source, &after, &parked)?;
         self.commit(Change {
@@ -116,7 +128,9 @@ impl Manager {
             bail!("A previous change must be recovered first");
         }
         if state.parked != change.parked_before {
-            bail!("Disabled definitions changed; wait for the menu to update before toggling");
+            bail!(
+                "Disabled definitions changed; wait for the menu to update before making changes"
+            );
         }
         state.pending = Some(Pending {
             change: change.clone(),

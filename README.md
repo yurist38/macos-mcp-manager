@@ -4,6 +4,8 @@ A macOS menu bar app for switching MCP configurations per AI client.
 
 Click a server to switch its configuration. Each client submenu includes reload instructions; it never quits clients, starts MCP servers, or interrupts sessions. It polls the small set of configuration files every two seconds and updates the menu when they change. Unconfigured clients remain visible with an explanatory message.
 
+To uninstall a server, open its client submenu → **Uninstall Server** → select the server and confirm. This permanently removes its user configuration and any disabled copy saved by MCP Manager. Other clients and installed server software are unaffected; reload or restart the client afterward. There is no undo. Codex plugin entries instead offer **Remove Policy**, which removes only user policy settings (including nested settings for a whole-plugin entry). The plugin remains installed and its defaults apply, so removing a disabled policy can re-enable it; use Codex to uninstall the plugin itself.
+
 ![Preview](./preview.jpg)
 
 ## Installation

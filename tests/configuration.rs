@@ -35,6 +35,158 @@ fn toggle(manager: &Manager, name: &str) {
     manager.toggle(client, server).unwrap();
 }
 
+fn uninstall(manager: &Manager, name: &str) {
+    let view = manager.snapshot().unwrap().clients.remove(0);
+    let server = view
+        .servers
+        .iter()
+        .find(|server| server.name == name)
+        .unwrap();
+    manager.uninstall(&view, server).unwrap();
+}
+
+#[test]
+fn uninstall_removes_active_and_disabled_json_servers_for_every_client() {
+    for kind in [
+        ClientKind::ClaudeDesktop,
+        ClientKind::ClaudeCode,
+        ClientKind::VsCode,
+        ClientKind::Cursor,
+    ] {
+        for disabled in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let key = if kind == ClientKind::VsCode {
+                "servers"
+            } else {
+                "mcpServers"
+            };
+            let before = format!(
+                "{{\n// keep comment\n\"unrelated\": {{\"keep\": true}},\n\"{key}\": {{\"a\": {{\"command\": \"test\", \"env\": {{\"TOKEN\": \"secret\"}}}}, \"b\": {{\"command\": \"other\"}}}}}}\n"
+            );
+            let manager = manager(temp.path(), kind, &before);
+            if disabled {
+                toggle(&manager, "a");
+            }
+            uninstall(&manager, "a");
+            let after = fs::read_to_string(temp.path().join("config.json")).unwrap();
+            assert!(after.contains("// keep comment"));
+            assert!(!after.contains("secret"));
+            let json: serde_json::Value =
+                serde_json::from_str(&after.replace("// keep comment", "")).unwrap();
+            assert!(json[key].get("a").is_none());
+            assert_eq!(json[key]["b"]["command"], "other");
+            assert_eq!(json["unrelated"]["keep"], true);
+            assert!(manager.store.load().unwrap().parked.is_empty());
+            drop(manager);
+            let reopened = Manager::open(
+                vec![Source {
+                    kind,
+                    path: temp.path().join("config.json"),
+                }],
+                temp.path().join("state"),
+            )
+            .unwrap();
+            assert_eq!(reopened.snapshot().unwrap().clients[0].servers.len(), 1);
+            assert_eq!(reopened.snapshot().unwrap().clients[0].servers[0].name, "b");
+        }
+    }
+}
+
+#[test]
+fn uninstall_removes_toml_tables_and_inline_definitions() {
+    for before in [
+        "# keep\nmodel = 'example'\n[mcp_servers.a]\ncommand = 'test'\n[mcp_servers.a.env]\nTOKEN = 'secret'\n[mcp_servers.b]\ncommand = 'other'\n",
+        "# keep\nmodel = 'example'\nmcp_servers = { a = { command = 'test', enabled = false }, b = { command = 'other' } }\n",
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = manager(temp.path(), ClientKind::Codex, before);
+        uninstall(&manager, "a");
+        let after = fs::read_to_string(temp.path().join("config.toml")).unwrap();
+        assert!(after.contains("# keep"));
+        assert!(after.contains("model = 'example'"));
+        assert!(!after.contains("secret"));
+        let view = manager.snapshot().unwrap().clients.remove(0);
+        assert_eq!(view.servers.len(), 1);
+        assert_eq!(view.servers[0].name, "b");
+    }
+}
+
+#[test]
+fn uninstall_can_remove_policy_under_disabled_plugin_or_whole_plugin_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(
+        temp.path(),
+        ClientKind::Codex,
+        "[plugins.sample]\nenabled = false\n[plugins.sample.mcp_servers.docs]\nenabled = false\n[plugins.sample.mcp_servers.other]\nenabled = true\n",
+    );
+    uninstall(&manager, "docs (sample; plugin disabled)");
+    let view = manager.snapshot().unwrap().clients.remove(0);
+    assert_eq!(view.servers.len(), 2);
+    assert!(view.servers.iter().all(|server| !server.enabled));
+    uninstall(&manager, "Plugin: sample (whole plugin)");
+    assert!(manager.snapshot().unwrap().clients[0].servers.is_empty());
+}
+
+#[test]
+fn uninstall_refuses_stale_configuration_and_stale_disabled_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = manager(
+        temp.path(),
+        ClientKind::ClaudeDesktop,
+        "{\"mcpServers\":{\"a\":{\"command\":\"test\"}}}",
+    );
+    let active = manager.snapshot().unwrap().clients.remove(0);
+    toggle(&manager, "a");
+    assert!(manager.uninstall(&active, &active.servers[0]).is_err());
+    let disabled = manager.snapshot().unwrap().clients.remove(0);
+    uninstall(&manager, "a");
+    assert!(manager.uninstall(&disabled, &disabled.servers[0]).is_err());
+    assert!(manager.store.load().unwrap().parked.is_empty());
+    let external = "{\"mcpServers\":{\"a\":{\"command\":\"external\"}}}";
+    write(&temp.path().join("config.json"), external);
+    assert!(manager.uninstall(&active, &active.servers[0]).is_err());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("config.json")).unwrap(),
+        external
+    );
+}
+
+#[test]
+fn recovery_finishes_uninstall_of_a_parked_server_with_unchanged_config_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = manager(
+        temp.path(),
+        ClientKind::ClaudeDesktop,
+        "{\"mcpServers\":{\"a\":{\"command\":\"test\"}}}",
+    );
+    toggle(&first, "a");
+    let view = first.snapshot().unwrap().clients.remove(0);
+    let mut state = first.store.load().unwrap();
+    let contents = view.contents.unwrap();
+    state.pending = Some(Pending {
+        change: Change {
+            path: view.source.path,
+            before: contents.clone(),
+            after: contents,
+            parked_before: state.parked.clone(),
+            parked_after: Default::default(),
+        },
+    });
+    first.store.save(&state).unwrap();
+    drop(first);
+    let reopened = Manager::open(
+        vec![Source {
+            kind: ClientKind::ClaudeDesktop,
+            path: temp.path().join("config.json"),
+        }],
+        temp.path().join("state"),
+    )
+    .unwrap();
+    assert!(reopened.snapshot().unwrap().clients[0].servers.is_empty());
+    assert!(reopened.store.load().unwrap().parked.is_empty());
+    assert!(reopened.store.load().unwrap().pending.is_none());
+}
+
 #[test]
 fn codex_preserves_comments_credentials_and_unrelated_settings() {
     let temp = tempfile::tempdir().unwrap();

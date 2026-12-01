@@ -341,6 +341,51 @@ pub fn edit(
     }
 }
 
+/// Remove a user definition (or a Codex plugin policy), including any parked copy.
+pub fn uninstall(
+    source: &Source,
+    contents: &str,
+    server: &Server,
+    parked: &mut Parked,
+) -> Result<String> {
+    match &server.target {
+        Target::Toml(path) => {
+            let mut document = parse_toml(contents)?;
+            let (name, parents) = path.split_last().context("Invalid server path")?;
+            let mut item = document.as_item_mut();
+            for segment in parents {
+                item = item
+                    .as_table_like_mut()
+                    .and_then(|table| table.get_mut(segment))
+                    .context("Server changed; wait for the menu to update before uninstalling")?;
+            }
+            item.as_table_like_mut()
+                .context("Invalid server table")?
+                .remove(name)
+                .context("Server disappeared; wait for the menu to update before uninstalling")?;
+            Ok(document.to_string())
+        }
+        Target::Json(name) => {
+            let key = parked_key(&source.path, name);
+            if !server.enabled {
+                parked
+                    .remove(&key)
+                    .context("Disabled definition is missing")?;
+                return Ok(contents.to_owned());
+            }
+            let root = parse_json(contents)?;
+            root.object_value()
+                .and_then(|object| object.get(source.json_key()))
+                .and_then(|property| property.value())
+                .and_then(|value| value.as_object())
+                .and_then(|definitions| definitions.get(name))
+                .context("Server disappeared; wait for the menu to update before uninstalling")?
+                .remove();
+            Ok(root.to_string())
+        }
+    }
+}
+
 pub fn parse_json(contents: &str) -> Result<CstRootNode> {
     // Accept JSONC, not the parser's more permissive JSON5 defaults.
     let options = ParseOptions {

@@ -29,6 +29,7 @@ use tray_icon::{
 #[derive(Clone)]
 enum Action {
     Toggle(Arc<ClientView>, Server),
+    Uninstall(Arc<ClientView>, Server),
     OpenConfig(PathBuf),
     Details(String),
     OpenUrl(&'static str),
@@ -53,7 +54,7 @@ pub fn run(manager: Manager) -> Result<()> {
         let _ = menu_proxy.send_event(UiEvent::Menu(event));
     }));
     let worker_proxy = event_loop.create_proxy();
-    let (work_tx, work_rx) = mpsc::channel::<(Arc<ClientView>, Server)>();
+    let (work_tx, work_rx) = mpsc::channel::<Action>();
     std::thread::spawn(move || {
         let mut previous: Option<Result<Snapshot, String>> = None;
         loop {
@@ -64,12 +65,23 @@ pub fn run(manager: Manager) -> Result<()> {
                     break;
                 }
             }
-            let (client, server) = match work_rx.recv_timeout(Duration::from_secs(2)) {
+            let action = match work_rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(command) => command,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
-            if let Err(error) = manager.toggle(&client, &server) {
+            let result = match action {
+                Action::Toggle(client, server) => manager.toggle(&client, &server),
+                Action::Uninstall(client, server) => {
+                    if confirm_uninstall(&client, &server) {
+                        manager.uninstall(&client, &server)
+                    } else {
+                        Ok(())
+                    }
+                }
+                _ => continue,
+            };
+            if let Err(error) = result {
                 let _ = worker_proxy
                     .send_event(UiEvent::Failed(format!("Change not applied: {error}")));
             }
@@ -130,8 +142,8 @@ pub fn run(manager: Manager) -> Result<()> {
                 if let Some(action) = actions.get(&event.id).cloned() {
                     match action {
                         Action::Quit => *control_flow = ControlFlow::Exit,
-                        Action::Toggle(client, server) => {
-                            let _ = work_tx.send((client, server));
+                        action @ (Action::Toggle(_, _) | Action::Uninstall(_, _)) => {
+                            let _ = work_tx.send(action);
                         }
                         Action::OpenConfig(path) => open_configuration(&path),
                         Action::Details(message) => show_message(&message),
@@ -203,6 +215,24 @@ fn build_menu(
                 }
             }
             submenu.append(&PredefinedMenuItem::separator())?;
+            if !client.servers.is_empty() {
+                let uninstall = Submenu::new("Uninstall Server", true);
+                for server in &client.servers {
+                    let remove = id();
+                    let label = if is_plugin_policy(server) {
+                        format!("Remove Policy: {}…", menu_label(&server.name))
+                    } else {
+                        format!("{}…", menu_label(&server.name))
+                    };
+                    uninstall.append(&MenuItem::with_id(remove.clone(), label, true, None))?;
+                    actions.insert(
+                        remove,
+                        Action::Uninstall(shared_client.clone(), server.clone()),
+                    );
+                }
+                submenu.append(&uninstall)?;
+                submenu.append(&PredefinedMenuItem::separator())?;
+            }
             let guidance = id();
             submenu.append(&MenuItem::with_id(
                 guidance.clone(),
@@ -413,6 +443,44 @@ fn open_configuration(path: &Path) {
         .spawn();
 }
 
+fn is_plugin_policy(server: &Server) -> bool {
+    matches!(&server.target, macos_mcp_manager::clients::Target::Toml(path) if path.first().is_some_and(|key| key == "plugins"))
+}
+
+fn confirm_uninstall(client: &ClientView, server: &Server) -> bool {
+    let (title, button, explanation) = if is_plugin_policy(server) {
+        (
+            "Remove Codex plugin policy?",
+            "Remove Policy",
+            "This removes the selected user policy, including any settings beneath it. The plugin stays installed and its defaults will apply; a disabled server or plugin may become enabled again. Use Codex to uninstall the plugin itself.",
+        )
+    } else {
+        (
+            "Uninstall MCP server?",
+            "Uninstall",
+            "This permanently removes the server definition from this client's user configuration and any disabled copy saved by MCP Manager. There is no undo. Restart or reload the client to apply the change. Server software and other clients are unaffected.",
+        )
+    };
+    let message = format!(
+        "{}\n{}\n\n{explanation}",
+        client.source.kind.name(),
+        server.name
+    );
+    // Run on the worker thread so the native event loop stays responsive. Names
+    // are passed as arguments, never interpolated into executable AppleScript.
+    let script = "on run argv\ndisplay alert (item 1 of argv) message (item 2 of argv) buttons {\"Cancel\", item 3 of argv} default button \"Cancel\" cancel button \"Cancel\"\nend run";
+    Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg(script)
+        .arg(title)
+        .arg(message)
+        .arg(button)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 pub(crate) fn show_message(message: &str) {
     // User-controlled names are arguments, never interpolated into AppleScript source.
     let script = "on run argv\ndisplay alert \"MCP Manager\" message (item 1 of argv) buttons {\"OK\"} default button \"OK\"\nend run";
@@ -436,12 +504,45 @@ pub(crate) fn verify_menu_icons() {
         .into_iter()
         .map(|source| ClientView {
             source,
-            servers: Vec::new(),
+            servers: vec![Server {
+                name: "Fixture & server".into(),
+                enabled: false,
+                can_toggle: true,
+                target: macos_mcp_manager::clients::Target::Json("Fixture & server".into()),
+            }],
             error: None,
             contents: None,
         })
         .collect();
-    let (menu, _) = build_menu(&Ok(Snapshot { clients }), 1, &icons).unwrap();
+    let (menu, actions) = build_menu(&Ok(Snapshot { clients }), 1, &icons).unwrap();
+    assert_eq!(
+        actions
+            .values()
+            .filter(|action| matches!(action, Action::Uninstall(_, _)))
+            .count(),
+        5
+    );
+    for item in menu.items() {
+        if let tray_icon::menu::MenuItemKind::Submenu(client) = item {
+            let uninstall = client
+                .items()
+                .into_iter()
+                .find_map(|item| match item {
+                    tray_icon::menu::MenuItemKind::Submenu(item)
+                        if item.text() == "Uninstall Server" =>
+                    {
+                        Some(item)
+                    }
+                    _ => None,
+                })
+                .expect("client must expose the uninstall submenu");
+            let items = uninstall.items();
+            assert_eq!(items.len(), 1);
+            assert!(
+                matches!(actions.get(items[0].id()), Some(Action::Uninstall(_, server)) if server.name == "Fixture & server")
+            );
+        }
+    }
     let rebuilt = Menu::new();
     for item in menu.items() {
         use tray_icon::menu::MenuItemKind;
